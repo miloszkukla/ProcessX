@@ -2,6 +2,7 @@ using Microsoft.Win32.SafeHandles;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -21,6 +22,8 @@ public sealed class Command : IAsyncEnumerable<string>
     bool noThrow;
     bool? quiet; // null: follow Zx.quiet
     bool inherit;
+    Func<string, Task>? onStdOut;
+    Func<string, Task>? onStdErr;
     TimeSpan? timeout;
     CancellationToken cancellationToken;
     string? workingDirectory;
@@ -64,6 +67,28 @@ public sealed class Command : IAsyncEnumerable<string>
     /// so <c>Quiet(false)</c> echoes the output of this command even when everything else is quiet.
     /// </summary>
     public Command Quiet(bool quiet = true) => With(x => x.quiet = quiet);
+
+    /// <summary>Send each stdout line to the handler instead of capturing or echoing it.</summary>
+    public Command OnStdOut(Action<string> handler) => OnStdOut(AsAsync(handler));
+
+    /// <summary>Await the handler for each stdout line instead of capturing or echoing it.</summary>
+    public Command OnStdOut(Func<string, Task> handler) => With(x => x.onStdOut = handler ?? throw new ArgumentNullException(nameof(handler)));
+
+    /// <summary>Send each stderr line to the handler instead of capturing or echoing it, even on failure.</summary>
+    public Command OnStdErr(Action<string> handler) => OnStdErr(AsAsync(handler));
+
+    /// <summary>Await the handler for each stderr line instead of capturing or echoing it, even on failure.</summary>
+    public Command OnStdErr(Func<string, Task> handler) => With(x => x.onStdErr = handler ?? throw new ArgumentNullException(nameof(handler)));
+
+    static Func<string, Task> AsAsync(Action<string> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return line =>
+        {
+            handler(line);
+            return Task.CompletedTask;
+        };
+    }
 
     /// <summary>
     /// Do not capture output: the process uses this process's stdout/stderr directly,
@@ -159,7 +184,7 @@ public sealed class Command : IAsyncEnumerable<string>
 
     public TaskAwaiter<CommandResult> GetAwaiter() => ExecuteAsync().GetAwaiter();
 
-    /// <summary>Start the command and capture its output.</summary>
+    /// <summary>Start the command and capture output that has no handler.</summary>
     public async Task<CommandResult> ExecuteAsync(CancellationToken cancellationToken = default)
     {
         var stdOut = new List<string>();
@@ -187,10 +212,12 @@ public sealed class Command : IAsyncEnumerable<string>
 
     /// <summary>
     /// Start the command and read stdout line by line as it is produced.
-    /// stderr is echoed (unless quiet) and kept for <see cref="ProcessErrorException"/>.
+    /// Unless handled by OnStdErr, stderr is echoed (unless quiet) and kept for <see cref="ProcessErrorException"/>.
     /// </summary>
     public async IAsyncEnumerator<string> GetAsyncEnumerator(CancellationToken cancellationToken = default)
     {
+        if (onStdOut != null) throw new InvalidOperationException("OnStdOut can not be used with await foreach.");
+
         var stdErr = new List<string>();
 
         await using var execution = new Execution(this, stdErr, cancellationToken);
@@ -215,7 +242,7 @@ public sealed class Command : IAsyncEnumerable<string>
     /// <summary>
     /// Start the command and return stdout as raw bytes, for commands that write binary data
     /// (<c>git archive</c>, <c>curl</c>, image tools). Nothing is decoded or split into lines.
-    /// stderr is still read as text: echoed (unless quiet) and kept for <see cref="ProcessErrorException"/>.
+    /// stderr is still read as text and can be handled by OnStdErr.
     /// </summary>
     public async Task<byte[]> ToBytesAsync(CancellationToken cancellationToken = default)
     {
@@ -226,10 +253,12 @@ public sealed class Command : IAsyncEnumerable<string>
 
     /// <summary>
     /// Start the command and copy stdout as raw bytes to <paramref name="destination"/>, without holding it in memory.
-    /// The result has the exit code and stderr, and no stdout.
+    /// The result has the exit code and any unhandled stderr, and no stdout.
     /// </summary>
     public async Task<CommandResult> ToStreamAsync(Stream destination, CancellationToken cancellationToken = default)
     {
+        if (onStdOut != null) throw new InvalidOperationException("OnStdOut can not be used with binary output.");
+
         var stdErr = new List<string>();
 
         await using var execution = new Execution(this, stdErr, cancellationToken, rawOutput: true);
@@ -343,6 +372,8 @@ public sealed class Command : IAsyncEnumerable<string>
         readonly CancellationTokenSource linkedSource;
         readonly List<Process> processes = new();
         readonly List<Task> errorPumps = new();
+        readonly SemaphoreSlim? errorHandlerLock;
+        ExceptionDispatchInfo? pumpError;
         volatile Exception? inputError;
 
         static readonly TimeSpan DefaultGracePeriod = TimeSpan.FromSeconds(3);
@@ -360,6 +391,7 @@ public sealed class Command : IAsyncEnumerable<string>
             this.errors = errors;
             this.callerToken = callerToken;
             this.rawOutput = rawOutput;
+            if (command.upstream != null && command.onStdErr != null) errorHandlerLock = new(1, 1);
             this.linkedSource = CancellationTokenSource.CreateLinkedTokenSource(command.cancellationToken, callerToken, timeoutSource.Token);
             this.Echo = !(command.quiet ?? Zx.quiet);
         }
@@ -378,6 +410,18 @@ public sealed class Command : IAsyncEnumerable<string>
         {
             var chain = command.Flatten();
             var inputSource = FindInput(chain);
+
+            foreach (var current in chain)
+            {
+                if (current.inherit && (current.onStdOut != null || current.onStdErr != null))
+                {
+                    throw new InvalidOperationException("Output handlers can not be used with Inherit.");
+                }
+                if (current != command && current.onStdOut != null)
+                {
+                    throw new InvalidOperationException("OnStdOut can only be used on the last command of a pipeline.");
+                }
+            }
 
             SafeFileHandle? stdin = null;
             SafeFileHandle? inputWriter = null;
@@ -441,7 +485,7 @@ public sealed class Command : IAsyncEnumerable<string>
                         // every stderr that ReadLinesAsync does not read needs its own reader
                         if (startInfo.RedirectStandardError && (!isLast || rawOutput))
                         {
-                            errorPumps.Add(PumpErrorAsync(process));
+                            errorPumps.Add(PumpErrorAsync(process, current.onStdErr ?? command.onStdErr));
                         }
 
                         if (inputWriter != null)
@@ -554,19 +598,40 @@ public sealed class Command : IAsyncEnumerable<string>
             }
         }
 
-        // stderr of a command in the middle of a pipeline
-        async Task PumpErrorAsync(Process process)
+        // stderr of an upstream command or a command with binary stdout
+        async Task PumpErrorAsync(Process process, Func<string, Task>? handler)
         {
             try
             {
                 while (await process.StandardError.ReadLineAsync(Token).ConfigureAwait(false) is { } line)
                 {
-                    AddError(line);
+                    if (handler == null) AddError(line);
+                    else await HandleErrorAsync(handler, line).ConfigureAwait(false);
                 }
+            }
+            catch (Exception ex) when (handler != null && !Token.IsCancellationRequested)
+            {
+                // Interrupt the foreground read or wait. DisposeAsync rethrows after stopping the pipeline.
+                Interlocked.CompareExchange(ref pumpError, ExceptionDispatchInfo.Capture(ex), null);
+                linkedSource.Cancel();
             }
             catch
             {
                 // canceled or killed; the reader of the last command reports it
+            }
+        }
+
+        async ValueTask HandleErrorAsync(Func<string, Task> handler, string line)
+        {
+            // Several processes may share the pipeline's stderr handler.
+            if (errorHandlerLock != null) await errorHandlerLock.WaitAsync(Token).ConfigureAwait(false);
+            try
+            {
+                await handler(line).WaitAsync(Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                errorHandlerLock?.Release();
             }
         }
 
@@ -608,17 +673,26 @@ public sealed class Command : IAsyncEnumerable<string>
             {
                 while (true)
                 {
-                    bool hasNext;
                     try
                     {
-                        hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                        if (!await enumerator.MoveNextAsync().ConfigureAwait(false)) break;
+                        var line = enumerator.Current;
+                        if (line.StandardError && command.onStdErr != null)
+                        {
+                            await HandleErrorAsync(command.onStdErr, line.Content).ConfigureAwait(false);
+                            continue;
+                        }
+                        if (!line.StandardError && command.onStdOut != null)
+                        {
+                            await command.onStdOut(line.Content).WaitAsync(Token).ConfigureAwait(false);
+                            continue;
+                        }
                     }
                     catch (OperationCanceledException) when (IsTimeout)
                     {
                         throw CreateTimeoutException();
                     }
 
-                    if (!hasNext) break;
                     yield return enumerator.Current;
                 }
             }
@@ -638,6 +712,7 @@ public sealed class Command : IAsyncEnumerable<string>
                     await process.WaitForExitAsync(Token).ConfigureAwait(false);
                 }
                 await Task.WhenAll(errorPumps).ConfigureAwait(false);
+                Token.ThrowIfCancellationRequested(); // a handler may still have been running after the processes exited
             }
             catch (OperationCanceledException) when (IsTimeout)
             {
@@ -762,6 +837,8 @@ public sealed class Command : IAsyncEnumerable<string>
             }
             linkedSource.Dispose();
             timeoutSource.Dispose();
+            errorHandlerLock?.Dispose();
+            pumpError?.Throw();
         }
     }
 }
